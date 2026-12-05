@@ -202,6 +202,17 @@ def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
         assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week"} for e in events)
 
 
+def test_goal_task_can_be_scheduled_by_operator(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Weekly check", assignee="ops", goal_mode=True)
+        task = kb.get_task(conn, tid)
+        assert not kb.agent_can_schedule(task)
+        assert not kb.schedule_task(conn, tid, from_agent=True)
+        assert kb.get_task(conn, tid).status == task.status
+        assert kb.schedule_task(conn, tid)
+        assert kb.get_task(conn, tid).status == "scheduled"
+
+
 
 
 

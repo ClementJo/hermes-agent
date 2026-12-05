@@ -141,6 +141,7 @@ def test_scheduled_tasks_have_their_own_column_not_todo(client):
         "/api/plugins/kanban/tasks",
         json={"title": "wait for indexed data", "assignee": "ops"},
     ).json()["task"]
+    assert task["agent_can_schedule"] is True
 
     conn = kbc.connect()
     try:
@@ -155,7 +156,8 @@ def test_scheduled_tasks_have_their_own_column_not_todo(client):
     r = client.get("/api/plugins/kanban/board")
     assert r.status_code == 200
     columns = {c["name"]: c["tasks"] for c in r.json()["columns"]}
-    assert any(t["id"] == task["id"] for t in columns["scheduled"])
+    scheduled = next(t for t in columns["scheduled"] if t["id"] == task["id"])
+    assert scheduled["agent_can_schedule"] is False
     assert not any(t["id"] == task["id"] for t in columns["todo"])
 
 def test_tenant_filter(client):

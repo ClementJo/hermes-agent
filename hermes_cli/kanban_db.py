@@ -3821,23 +3821,34 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
     return True
 
 
+_SCHEDULABLE_STATUSES = ("todo", "ready", "running", "blocked")
+
+
+def agent_can_schedule(task: Task) -> bool:
+    """Whether an agent may park a task in its current state."""
+    return not task.goal_mode and task.status in _SCHEDULABLE_STATUSES
+
+
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None,
+    expected_run_id: Optional[int] = None, from_agent: bool = False,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
     until ``unblock_task`` re-gates it."""
     with write_txn(conn):
-        params: list[Any] = [task_id]
-        sql = """
+        params: list[Any] = [task_id, *_SCHEDULABLE_STATUSES]
+        slots = ",".join("?" for _ in _SCHEDULABLE_STATUSES)
+        sql = f"""
             UPDATE tasks
                SET status       = 'scheduled',
                    claim_lock   = NULL,
                    claim_expires= NULL,
                    worker_pid   = NULL
              WHERE id = ?
-               AND status IN ('todo', 'ready', 'running', 'blocked')
+               AND status IN ({slots})
         """
+        if from_agent:
+            sql += " AND COALESCE(goal_mode, 0) = 0"
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params.append(int(expected_run_id))

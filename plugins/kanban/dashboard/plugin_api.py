@@ -179,6 +179,7 @@ _CARD_SUMMARY_PREVIEW_CHARS = 200
 def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
                current_run_started_at: Optional[int] = None) -> dict[str, Any]:
     d = asdict(task)
+    d["agent_can_schedule"] = kanban_db.agent_can_schedule(task)
     # Derived age metrics so the UI can colour stale cards without client deltas.
     try:
         d["age"] = kanban_db.task_age(task)

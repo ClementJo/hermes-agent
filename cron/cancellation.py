@@ -18,6 +18,7 @@ import contextlib
 import os
 import tempfile
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol
 
@@ -30,6 +31,20 @@ from cron.executions import cancellable_execution
 _MARKER_TTL_SECONDS = 24 * 3600
 
 _DEFAULT_REASON = "cancelled on request (hermes cron cancel)"
+
+
+_expected_execution: ContextVar[Optional[tuple[str, Optional[str]]]] = ContextVar(
+    "expected_cron_execution", default=None)
+
+
+@contextlib.contextmanager
+def exact_cancel_execution(job_id: str, execution_id: Optional[str]):
+    """Limit this job's cancellation to the observed attempt, including an idle observation."""
+    token = _expected_execution.set((job_id, execution_id))
+    try:
+        yield
+    finally:
+        _expected_execution.reset(token)
 
 
 def _cancels_dir() -> Path:
@@ -224,6 +239,10 @@ def run_job_unless_cancelled(run_job, job, run_kwargs, teardown, fence, executio
 def cancel_run(job_id: str, *, reason: Optional[str] = None) -> dict[str, Any]:
     """Request cancellation of the job's live run. A job with nothing in flight is a no-op."""
     record = cancellable_execution(job_id)
+    expected = _expected_execution.get()
+    if expected is not None and expected[0] == job_id and record and record["id"] != expected[1]:
+        return {"success": True, "cancelled": False, "execution_id": None,
+                "detail": "The observed execution is no longer current."}
     if record is None:
         return {
             "success": True,

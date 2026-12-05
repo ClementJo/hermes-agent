@@ -62,6 +62,21 @@ def test_cancel_run_targets_the_live_execution():
     assert CancelRequest(record["id"]).is_set()
 
 
+def test_exact_cancel_execution_tracks_the_observed_attempt():
+    from cron.cancellation import cancel_requested, cancel_run, exact_cancel_execution
+    from cron.executions import finish_execution
+
+    first = _claim("job-daily")
+    finish_execution(first["id"], success=True)
+    second = _claim("job-daily")
+    for observed in [first["id"], None]:
+        with exact_cancel_execution("job-daily", observed):
+            assert not cancel_run("job-daily")["cancelled"]
+        assert not cancel_requested(second["id"])
+    with exact_cancel_execution("job-daily", second["id"]):
+        assert cancel_run("job-daily")["execution_id"] == second["id"]
+
+
 def test_cancel_reaches_a_live_run_behind_a_refused_trigger():
     """A Run-now refused while a run is live books a newer failed row; the live run stays cancellable."""
     from cron.cancellation import cancel_run

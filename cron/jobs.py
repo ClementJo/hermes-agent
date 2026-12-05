@@ -1938,6 +1938,19 @@ class AmbiguousJobReference(LookupError):
             f"Use the job ID instead.")
 
 
+_exact_job_ref: ContextVar[Optional[str]] = ContextVar("exact_job_ref", default=None)
+
+
+@contextlib.contextmanager
+def exact_job_reference(job_id: str):
+    """Keep a stored job ID exact while calling helpers that also accept names."""
+    token = _exact_job_ref.set(job_id)
+    try:
+        yield
+    finally:
+        _exact_job_ref.reset(token)
+
+
 def resolve_job_ref(ref: str) -> Optional[dict[str, Any]]:
     """Resolve an ID or name to a job record. Exact ID wins, then case-insensitive name; an
     ambiguous name raises AmbiguousJobReference rather than silently picking one."""
@@ -1947,6 +1960,8 @@ def resolve_job_ref(ref: str) -> Optional[dict[str, Any]]:
     by_id = next((j for j in jobs if j["id"] == ref), None)
     if by_id is not None:
         return _normalize_job_record(by_id)
+    if ref == _exact_job_ref.get():
+        return None
     ref_lower = ref.lower()
     name_matches = [j for j in jobs if (j.get("name") or "").lower() == ref_lower]
     if not name_matches:

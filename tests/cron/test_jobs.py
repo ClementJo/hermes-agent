@@ -690,6 +690,16 @@ class TestResolveJobRef:
         job = create_job(prompt="A", schedule="1h", name="alpha")
         assert resolve_job_ref(job["id"])["id"] == job["id"]
 
+    def test_exact_job_reference_scopes_only_the_stored_reference(self, hermes_home):
+        from cron.jobs import exact_job_reference, resolve_job_ref
+
+        job = create_job(prompt="A", schedule="1h", name="alpha")
+        with exact_job_reference(job["id"]):
+            assert resolve_job_ref(job["id"])["id"] == job["id"]
+            assert resolve_job_ref("alpha")["id"] == job["id"]
+            with exact_job_reference("alpha"):
+                assert resolve_job_ref("alpha") is None
+            assert resolve_job_ref("alpha")["id"] == job["id"]
 
     def test_mutations_refuse_ambiguous_name(self, hermes_home):
         """pause/resume/trigger/remove must refuse to act on an ambiguous name."""

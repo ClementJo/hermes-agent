@@ -71,13 +71,19 @@ class FileAuthority:
 
 
 @dataclass(frozen=True)
+class _Receipt:
+    identifier: str
+    owner: str
+
+
+@dataclass(frozen=True)
 class _Ticket:
     scope: _Scope
     expires_at: float
     #: Requests (GET or HEAD) a download ticket still admits; None for a stream ticket, which
     #: lasts until it expires.
     uses_left: int | None
-    authority: FileAuthority
+    authority: FileAuthority | _Receipt
     #: Generation of the browser credential the minting request presented
     #: (``hermes_cli.browser_credential``; None for any other credential): the ticket redeems only
     #: while it is current, so a sign-out that lands between the request's admission and the mint
@@ -111,8 +117,22 @@ def mint(route: str, query: Mapping[str, str], *, authority: FileAuthority,
     """Ticket for GET/HEAD of ``ROUTES[route]`` with exactly ``query`` (plus ``ticket``); minted for
     a request admitted with *session_token*, it records that browser credential's generation and
     redeems only while it is current."""
-    route_path = ROUTES[route]
-    download = route == "download"
+    return _mint(ROUTES[route], query, authority, route == "download", session_token)
+
+
+def mint_receipt(route_path: str, receipt_id: str, *, owner: str, session_token: str | None = None) -> str:
+    """Bind an opaque resource to an authenticated extension's download route and owner.
+
+    The route must authenticate the caller again and authorize the resource at read time.
+    A receipt ticket never authenticates a request to the web server.
+    """
+    if not owner or not receipt_id or not route_path.startswith("/") or "?" in route_path:
+        raise ValueError("A route, receipt identifier and owner are required")
+    return _mint(route_path, {"receipt_id": receipt_id}, _Receipt(receipt_id, owner), True, session_token)
+
+
+def _mint(route_path: str, query: Mapping[str, str], authority: FileAuthority | _Receipt,
+          download: bool, session_token: str | None) -> str:
     now = time.monotonic()
     ticket = secrets.token_urlsafe(32)
     entry = _Ticket(
@@ -156,22 +176,38 @@ def _spend_use(ticket: str, entry: _Ticket) -> None:
 def redeem(request: Request) -> bool:
     """True when ``?ticket=`` authorizes this exact request; spends one of a download ticket's uses.
     A ticket minted under a browser credential that has since been replaced is dropped instead."""
+    authority = _consume(request, receipt_owner=None)
+    if not isinstance(authority, FileAuthority):
+        return False
+    request.state.file_ticket_authority = authority
+    return True
+
+
+def redeem_receipt(request: Request, *, owner: str) -> str | None:
+    """Return the minted identifier after independent authentication of the current owner."""
+    authority = _consume(request, receipt_owner=owner)
+    return authority.identifier if isinstance(authority, _Receipt) else None
+
+
+def _consume(request: Request, receipt_owner: str | None) -> FileAuthority | _Receipt | None:
     ticket = request.query_params.get("ticket", "")
     if not ticket or request.method not in ("GET", "HEAD"):
-        return False
+        return None
     scope = _scope(request.url.path, ((k, v) for k, v in request.query_params.multi_items() if k != "ticket"))
     with _lock:
         entry = _tickets.get(ticket)
         if entry is None or entry.scope != scope or entry.expires_at <= time.monotonic():
-            return False
+            return None
+        if isinstance(entry.authority, _Receipt):
+            if entry.authority.owner != receipt_owner:
+                return None
+        elif receipt_owner is not None:
+            return None
         if entry.generation is not None and not browser_credential.is_current(entry.generation):
             del _tickets[ticket]
-            return False
+            return None
         _spend_use(ticket, entry)
-    # Carry the captured authority through middleware to the resource opener.
-    # A middleware-only check would race deletion before FileResponse opens it.
-    request.state.file_ticket_authority = entry.authority
-    return True
+    return entry.authority
 
 
 browser_credential.on_rotate("file tickets", revoke_replaced)

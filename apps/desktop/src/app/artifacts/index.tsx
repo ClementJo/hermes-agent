@@ -43,6 +43,7 @@ import { openSessionFromPicker } from '../open-session'
 import { PageSearchShell } from '../page-search-shell'
 import type { SetStatusbarItemGroup } from '../shell/statusbar-controls'
 
+import { ArtifactTable as GalleryTable } from './artifact-table'
 import {
   ARTIFACT_FILTERS,
   type ArtifactFilter,
@@ -652,31 +653,17 @@ function ArtifactTable({
   const { t } = useI18n()
 
   return (
-    <table className="w-full min-w-176 table-fixed text-left text-[length:var(--conversation-caption-font-size)]">
-      <thead className="border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) text-[0.625rem] uppercase tracking-[0.08em] text-(--ui-text-tertiary)">
-        <tr>
-          {ARTIFACT_COLUMNS.map(col => (
-            <th className={cn(col.width(filter), 'px-2.5 py-1.5 font-medium')} key={col.id}>
-              {col.header(filter, t.artifacts)}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {artifacts.map(artifact => (
-          <tr className="group/artifact" key={artifact.id}>
-            {ARTIFACT_COLUMNS.map(col => {
-              const Cell = col.Cell
-
-              return (
-                <td className={cn('align-middle', col.bodyClassName)} key={col.id}>
-                  <Cell artifact={artifact} ctx={ctx} />
-                </td>
-              )
-            })}
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <GalleryTable
+      artifacts={artifacts}
+      className="w-full min-w-176 table-fixed text-left text-[length:var(--conversation-caption-font-size)]"
+      headingClassName="border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) text-[0.625rem] uppercase tracking-[0.08em] text-(--ui-text-tertiary)"
+      columns={ARTIFACT_COLUMNS.map(({ Cell, bodyClassName, header, id, width }) => ({
+        id,
+        title: header(filter, t.artifacts),
+        headingClassName: cn(width(filter), 'px-2.5 py-1.5 font-medium'),
+        cellClassName: cn('align-middle', bodyClassName),
+        render: artifact => <Cell artifact={artifact} ctx={ctx} />
+      }))}
+    />
   )
 }

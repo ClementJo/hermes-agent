@@ -847,7 +847,9 @@ async def _run_analysis(
     tool_name, rules = _ANALYSIS_KINDS[kind]
     if not isinstance(user_prompt, str):
         user_prompt = str(user_prompt) if user_prompt is not None else ""
-    debug_call_data = _debug_call_data(kind, source, user_prompt, model)
+    # Inline media is the payload itself. Keep it out of the call diagnostics.
+    display_source = f"inline {kind}" if source.startswith("data:") else source
+    debug_call_data = _debug_call_data(kind, display_source, user_prompt, model)
     temp_paths: list = []
 
     def finish(result: dict) -> str:
@@ -859,7 +861,7 @@ async def _run_analysis(
         from tools.context import is_interrupted
         if is_interrupted():
             return tool_error("Interrupted", success=False)
-        logger.info("Analyzing %s: %s", kind, source[:60])
+        logger.info("Analyzing %s: %s", kind, display_source[:60])
         logger.info("User prompt: %s", user_prompt[:100])
         analysis, scale_note = await stage(user_prompt, debug_call_data, temp_paths)
         analysis_length = len(analysis) if analysis else 0

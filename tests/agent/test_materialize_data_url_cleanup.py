@@ -1,54 +1,53 @@
-"""Regression test: temp file cleanup when materializing data URLs for vision.
+"""Inline media in the non-vision fallback keeps its source across isolated workspaces."""
+import json
+from unittest.mock import AsyncMock
 
-`_materialize_data_url_for_vision` creates a `NamedTemporaryFile(delete=False)`
-so the path can be handed to vision backends.  If `base64.b64decode` raises on
-a corrupt/unsupported data URL the temp file would otherwise persist forever
-on disk, leaking once per failed call.
-"""
-
-from __future__ import annotations
-
-import base64
-import os
-import tempfile
-from pathlib import Path
-
-import pytest
-
-from run_agent import AIAgent
+from agent.vision_message_prep import VisionMessagePrepMixin
 
 
-def _list_anthropic_tmpfiles(tmpdir: str) -> list[str]:
-    return [
-        name for name in os.listdir(tmpdir)
-        if name.startswith("anthropic_image_")
-    ]
+def test_inline_photo_reaches_the_auxiliary_as_data(monkeypatch, tmp_path):
+    import tempfile
+    from tools import vision_tools
+
+    temp = tmp_path / "host-temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aLuoAAAAASUVORK5CYII="
+    analyze = AsyncMock(return_value=json.dumps({"analysis": "read from pixels"}))
+    monkeypatch.setattr(vision_tools, "vision_analyze_tool", analyze)
+    agent = VisionMessagePrepMixin()
+    agent._anthropic_image_fallback_cache = {}
+    note = agent._describe_image_for_anthropic_fallback(url, "user")
+    assert analyze.await_args.kwargs["image_url"] == url
+    assert "read from pixels" in note and url not in note
+    assert list(temp.iterdir()) == []
 
 
-def test_b64decode_failure_does_not_leak_tempfile(monkeypatch, tmp_path):
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+def test_oversized_inline_photo_never_reaches_the_auxiliary(monkeypatch):
+    from tools import vision_tools
 
-    bad_url = "data:image/png;base64,!!!not-valid-base64!!!"
-    with pytest.raises(Exception):
-        AIAgent._materialize_data_url_for_vision(bad_url)
+    analyze = AsyncMock()
+    monkeypatch.setattr(vision_tools, "vision_analyze_tool", analyze)
+    agent = VisionMessagePrepMixin()
+    agent._anthropic_image_fallback_cache = {}
+    monkeypatch.setattr(agent, "_MAX_DATA_URL_BASE64_BYTES", 4)
+    note = agent._describe_image_for_anthropic_fallback("data:image/png;base64,AAAAAAAA", "user")
+    analyze.assert_not_awaited()
+    assert "too large" in note.lower()
 
-    leftovers = _list_anthropic_tmpfiles(str(tmp_path))
-    assert leftovers == [], f"leaked temp files after decode failure: {leftovers}"
 
+def test_inline_pixels_stay_out_of_analysis_diagnostics(monkeypatch):
+    import asyncio
+    from tools import vision_tools
 
-def test_successful_decode_returns_path_to_existing_file(monkeypatch, tmp_path):
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(vision_tools._debug, "log_call", lambda name, data: calls.append(data))
+    monkeypatch.setattr(vision_tools._debug, "save", lambda: None)
 
-    payload = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16  # a few bytes is enough
-    encoded = base64.b64encode(payload).decode("ascii")
-    good_url = f"data:image/png;base64,{encoded}"
+    async def stage(prompt, debug_data, temp_paths):
+        return "a picture", None
 
-    path_str, path_obj = AIAgent._materialize_data_url_for_vision(good_url)
-
-    assert isinstance(path_obj, Path)
-    assert path_obj.exists()
-    assert path_obj.read_bytes() == payload
-    assert path_str == str(path_obj)
-    # Caller is responsible for cleanup; mimic that here so the test leaves
-    # no artifacts behind.
-    path_obj.unlink()
+    source = "data:image/png;base64,private-pixels"
+    response = asyncio.run(vision_tools._run_analysis("image", source, "describe", None, stage))
+    assert json.loads(response)["success"]
+    assert calls and source not in json.dumps(calls)

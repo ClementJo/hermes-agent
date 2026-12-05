@@ -43,7 +43,7 @@ import { openSessionFromPicker } from '../open-session'
 import { PageSearchShell } from '../page-search-shell'
 import type { SetStatusbarItemGroup } from '../shell/statusbar-controls'
 
-import { ArtifactTable as GalleryTable } from './artifact-table'
+import { ArtifactGallery } from './artifact-gallery'
 import {
   ARTIFACT_FILTERS,
   type ArtifactFilter,
@@ -319,53 +319,33 @@ function ClassicArtifactsView(props: React.ComponentProps<'section'>) {
           </div>
         </div>
       ) : (
-        <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
-          <div className="flex flex-col gap-3 px-3 pb-2">
-            {visibleImageArtifacts.length > 0 && (
-              <section className="flex flex-col">
-                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3">
-                  <ArtifactsPagination
-                    className="ml-auto justify-end px-0"
-                    itemLabel={a.itemsImage}
-                    onPageChange={setImagePage}
-                    page={currentImagePage}
-                    pageSize={24}
-                    total={visibleImageArtifacts.length}
-                  />
-                </div>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] items-start gap-2 pt-1.5">
-                  {pagedImageArtifacts.map(artifact => (
-                    <ArtifactImageCard
-                      artifact={artifact}
-                      failedImage={failedImageIds.has(artifact.id)}
-                      key={artifact.id}
-                      onImageError={markImageFailed}
-                      onOpenChat={sessionId => openSessionFromPicker(sessionId, navigate)}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {visibleFileArtifacts.length > 0 && (
-              <section className="flex flex-col">
-                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3">
-                  <ArtifactsPagination
-                    className="ml-auto justify-end px-0"
-                    itemLabel={itemsLabel(kindFilter, a)}
-                    onPageChange={setFilePage}
-                    page={currentFilePage}
-                    pageSize={100}
-                    total={visibleFileArtifacts.length}
-                  />
-                </div>
-                <div className="overflow-x-auto rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-chat-bubble-background)">
-                  <ArtifactTable artifacts={pagedFileArtifacts} ctx={cellCtx} filter={kindFilter} />
-                </div>
-              </section>
-            )}
-          </div>
-        </div>
+        <ArtifactGallery
+          files={{
+            artifacts: pagedFileArtifacts,
+            className: 'w-full min-w-176 table-fixed text-left text-[length:var(--conversation-caption-font-size)]',
+            headingClassName: 'border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) text-[0.625rem] uppercase tracking-[0.08em] text-(--ui-text-tertiary)',
+            columns: ARTIFACT_COLUMNS.map(({ Cell, bodyClassName, header, id, width }) => ({
+              id,
+              title: header(kindFilter, a),
+              headingClassName: cn(width(kindFilter), 'px-2.5 py-1.5 font-medium'),
+              cellClassName: cn('align-middle', bodyClassName),
+              render: artifact => <Cell artifact={artifact} ctx={cellCtx} />
+            }))
+          }}
+          fileNavigation={
+            <ArtifactsPagination className="ml-auto justify-end px-0" itemLabel={itemsLabel(kindFilter, a)}
+              onPageChange={setFilePage} page={currentFilePage} pageSize={100} total={visibleFileArtifacts.length} />
+          }
+          images={pagedImageArtifacts}
+          imageNavigation={
+            <ArtifactsPagination className="ml-auto justify-end px-0" itemLabel={a.itemsImage}
+              onPageChange={setImagePage} page={currentImagePage} pageSize={24} total={visibleImageArtifacts.length} />
+          }
+          renderImage={artifact => (
+            <ArtifactImageCard artifact={artifact} failedImage={failedImageIds.has(artifact.id)} key={artifact.id}
+              onImageError={markImageFailed} onOpenChat={openChat} />
+          )}
+        />
       )}
     </PageSearchShell>
   )
@@ -640,30 +620,3 @@ const ARTIFACT_COLUMNS: readonly ArtifactColumn[] = [
     width: filter => (filter === 'link' ? 'w-[20%]' : 'w-[24%]')
   }
 ]
-
-function ArtifactTable({
-  artifacts,
-  ctx,
-  filter
-}: {
-  artifacts: readonly ArtifactRecord[]
-  ctx: CellCtx
-  filter: ArtifactFilter
-}) {
-  const { t } = useI18n()
-
-  return (
-    <GalleryTable
-      artifacts={artifacts}
-      className="w-full min-w-176 table-fixed text-left text-[length:var(--conversation-caption-font-size)]"
-      headingClassName="border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) text-[0.625rem] uppercase tracking-[0.08em] text-(--ui-text-tertiary)"
-      columns={ARTIFACT_COLUMNS.map(({ Cell, bodyClassName, header, id, width }) => ({
-        id,
-        title: header(filter, t.artifacts),
-        headingClassName: cn(width(filter), 'px-2.5 py-1.5 font-medium'),
-        cellClassName: cn('align-middle', bodyClassName),
-        render: artifact => <Cell artifact={artifact} ctx={ctx} />
-      }))}
-    />
-  )
-}

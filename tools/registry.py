@@ -4,6 +4,7 @@ at import to declare schema, handler, toolset membership and availability check;
 structures. Cycle-safe import chain: this module imports no tool file and none of the files above it;
 tool files import it at module level; tools/schemas.py imports both."""
 
+from copy import deepcopy
 import functools
 import importlib
 import inspect
@@ -535,6 +536,7 @@ class ToolRegistry:
         self._tools: dict[str, ToolEntry] = {}  # built-in / process-global registrations
         # Plugin overlays keyed by resolved HERMES_HOME; a profile sees its overlay first.
         self._scoped_tools: dict[str, dict[str, ToolEntry]] = {}
+        self._parameter_projections: dict[str, dict[object, dict[str, Callable]]] = {}
         # Plugin namespace -> operator opt-in for built-in override (lifecycle-managed);
         # scope attribution stays durable after policy removal so delayed callbacks
         # remain confined to the profile that loaded them.
@@ -951,6 +953,26 @@ class ToolRegistry:
 
     # ---- Schema retrieval --------------------------------------------
 
+    def register_parameter_projections(self, scope: str, projections: dict[str, Callable]) -> Callable:
+        """Register a profile-local group of parameter schema callbacks and return its disposer."""
+        if not projections or any(not isinstance(n, str) or not n or not callable(fn)
+                                  for n, fn in projections.items()):
+            raise ValueError("Provide a nonempty mapping of tool names to parameter projections")
+        token = object()
+        with self._lock:
+            self._parameter_projections.setdefault(scope, {})[token] = dict(projections)
+            self._generation += 1
+
+        def dispose():
+            with self._lock:
+                groups = self._parameter_projections.get(scope)
+                if groups and groups.pop(token, None) is not None:
+                    if not groups:
+                        del self._parameter_projections[scope]
+                    self._generation += 1
+
+        return dispose
+
     def get_definitions(self, tool_names: set[str], quiet: bool = False) -> list[dict]:
         """OpenAI-format schemas for the requested tools whose ``check_fn`` passes (or is
         absent). Probes use the ~30 s TTL cache so ``hermes tools enable`` lands quickly."""
@@ -965,7 +987,9 @@ class ToolRegistry:
                 if not quiet:
                     logger.debug("Tool %s unavailable (check failed)", name)
                 continue
-            result.append(self._definition(entry))
+            definition = self._definition(entry)
+            if definition is not None:
+                result.append(definition)
         return result
 
     def definition_for(self, name: str) -> Optional[dict]:
@@ -974,8 +998,7 @@ class ToolRegistry:
         entry = self.get_entry(name)
         return self._definition(entry) if entry else None
 
-    @staticmethod
-    def _definition(entry) -> dict:
+    def _definition(self, entry) -> Optional[dict]:
         schema_with_name = {**entry.schema, "name": entry.name}
         # Runtime-dynamic overrides (e.g. delegate_task limits); the caller's memo is
         # keyed on config.yaml mtime+size, so config changes invalidate it automatically.
@@ -989,6 +1012,20 @@ class ToolRegistry:
                     entry.name, exc, exc_info=True)
             if isinstance(overrides, dict):
                 schema_with_name.update(overrides)
+        with self._lock:
+            groups = self._parameter_projections.get(self.current_scope_key(), {}) if self._parameter_projections else {}
+            callbacks = [group[entry.name] for group in groups.values() if entry.name in group]
+        if callbacks:
+            try:
+                parameters = deepcopy(schema_with_name["parameters"])
+                for project in callbacks:
+                    parameters = project(parameters)
+                    if not isinstance(parameters, dict):
+                        raise TypeError("parameter projection must return a JSON Schema object")
+                schema_with_name["parameters"] = parameters
+            except Exception:
+                logger.warning("Cannot project parameter schema for %s", entry.name, exc_info=True)
+                return None
         return {"type": "function", "function": schema_with_name}
 
     # ---- Dispatch ----------------------------------------------------

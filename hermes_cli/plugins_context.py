@@ -278,6 +278,17 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         # tracking makes unload/force-reload remove this transport.
         self._track_mapping_entry("approval_transport", clean, transports, entry, None)
 
+    def register_tool_parameter_projections(self, projections: dict[str, Callable]) -> PluginRegistration:
+        """Adapt model-facing parameters for tools in the plugin's profile.
+
+        Each callback receives a copy of the current parameters and returns a JSON Schema
+        object. Callbacks compose in registration order. A failure omits the definition.
+        Use an execution middleware for runtime validation or authorization.
+        """
+        from tools.registry import registry
+        dispose = registry.register_parameter_projections(self._manager.scope_key, projections)
+        return self._track("tool_parameter_projections", self.plugin_id, dispose)
+
     @_serialized_replacement
     def register_tool(
         self, name: str, toolset: str, schema: dict, handler: Callable,

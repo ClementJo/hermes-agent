@@ -12,6 +12,43 @@ from hermes_cli.plugins_registrars import _SCOPED_PROVIDER_REGISTRARS, make_scop
 from hermes_constants import get_hermes_home
 
 
+def test_parameter_projection_reaches_direct_and_deferred_definitions(tmp_path):
+    import json
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.deferral import dispatch_tool_describe
+    from tools.registry import registry
+
+    manager = PluginManager()
+    ctx = PluginContext(PluginManifest(name="probe", source="bundled"), manager)
+    name = "projection_probe"
+    schema = {"name": name, "description": "Choose a mode", "parameters": {
+        "type": "object", "properties": {"mode": {"type": "string"}}}}
+    tool = ctx.register_tool(name, "probe", schema, lambda _args: "{}")
+
+    def select_mode(parameters):
+        parameters["properties"]["mode"]["enum"] = ["preview"]
+        return parameters
+
+    handle = ctx.register_tool_parameter_projections({name: select_mode})
+    try:
+        direct = registry.get_definitions({name})
+        params = direct[0]["function"]["parameters"]
+        assert params["properties"]["mode"]["enum"] == ["preview"]
+        assert "enum" not in schema["parameters"]["properties"]["mode"]
+        described = json.loads(dispatch_tool_describe({"names": [name]}, current_tool_defs=direct))
+        assert described["tools"][name]["parameters"] == params
+        token = set_hermes_home_override(tmp_path / "other")
+        try:
+            assert registry.definition_for(name) is None
+        finally:
+            reset_hermes_home_override(token)
+        handle.dispose()
+        assert registry.definition_for(name)["function"]["parameters"] == schema["parameters"]
+    finally:
+        handle.dispose()
+        tool.dispose()
+
+
 def _provider_for(base_ref: str, name: str):
     module, attr = base_ref.split(":")
     base = getattr(importlib.import_module(module), attr)

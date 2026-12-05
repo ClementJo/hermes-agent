@@ -21,6 +21,7 @@ Usage:
   xlsx_recalc.py book.xlsx
   xlsx_recalc.py book.xlsx --out recalced.xlsx
   xlsx_recalc.py book.xlsx --timeout 120
+  xlsx_recalc.py book.xlsx --user-profile /path/to/office-profile
 """
 from __future__ import annotations
 
@@ -57,6 +58,8 @@ def main(argv=None):
     ap.add_argument("--out", help="output path (default: replace input)")
     ap.add_argument("--timeout", type=int, default=180,
                     help="seconds to wait for soffice (default 180)")
+    ap.add_argument("--user-profile", type=Path,
+                    help="LibreOffice user installation directory for this conversion")
     args = ap.parse_args(argv)
 
     src = Path(args.file).resolve()
@@ -78,8 +81,10 @@ def main(argv=None):
         return 0
 
     with tempfile.TemporaryDirectory() as tmp:
+        profile = (["-env:UserInstallation=" + args.user_profile.resolve().as_uri()]
+                   if args.user_profile is not None else [])
         proc = subprocess.run(
-            [soffice, "--headless", "--calc", "--convert-to", "xlsx:Calc "
+            [soffice, *profile, "--headless", "--calc", "--convert-to", "xlsx:Calc "
              "MS Excel 2007 XML", "--outdir", tmp, str(src)],
             capture_output=True, text=True, encoding="utf-8",
             timeout=args.timeout,

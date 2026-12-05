@@ -588,3 +588,26 @@ def test_recalc_reports_json_both_ways(tmp_path):
     formulas = json.loads(run("xlsx_read.py", out, "--formulas").stdout)
     entry = formulas["formulas"][0]
     assert entry["formula"] == "=SUM(A1:A2)" and entry["cached"] == 5
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_recalc_uses_the_requested_profile(tmp_path, monkeypatch, configured):
+    import runpy
+    from types import SimpleNamespace
+
+    main = runpy.run_path(str(SCRIPTS / "xlsx_recalc.py"))["main"]
+    source = tmp_path / "source.xlsx"
+    Workbook().save(source)
+    profile = tmp_path / "office profile"
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/soffice")
+
+    def convert(command, **kwargs):
+        profiles = [arg for arg in command if arg.startswith("-env:UserInstallation=")]
+        assert profiles == (["-env:UserInstallation=" + profile.as_uri()] if configured else [])
+        destination = Path(command[command.index("--outdir") + 1])
+        shutil.copyfile(source, destination / source.name)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", convert)
+    options = ["--user-profile", str(profile)] if configured else []
+    assert main([str(source), *options]) == 0

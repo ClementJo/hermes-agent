@@ -188,7 +188,15 @@ def _rewind(holder, conn, session_id, payload):
     from ..conversation._store.mutation_transcript import rewind_in_transaction
     from ._local import local_physical_target
     physical = local_physical_target(conn, session_id)
+    if payload.get('last_user_only'):
+        from ..conversation._store.compression import _compression_tip_on
+        physical = _compression_tip_on(holder, conn, physical)
     require_idle(holder, conn, list({session_id, physical}))
+    if payload.get('last_user_only') and conn.execute(
+        "SELECT 1 FROM messages WHERE session_id=? AND active=1 AND role='user' AND id>? LIMIT 1",
+        (physical, payload['target_message_id']),
+    ).fetchone() is not None:
+        raise AuthorityRefusal('revision_conflict')
     # The client names the row: like a branch boundary it must be an active row of the physical
     # target. A row compaction archived (still shown, still carrying its id) would deactivate the
     # summary and every later turn, since both have larger ids. That refusal says so (``compacted:``

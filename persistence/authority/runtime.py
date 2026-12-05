@@ -247,8 +247,9 @@ class Rewind(_Command):
 
     target_message_id: int
     preserve_compaction_handoff: bool | None = None
+    last_user_only: bool | None = None
     operation: ClassVar[str] = "rewind"
-    _keys: ClassVar[tuple[str, ...]] = ("target_message_id", "preserve_compaction_handoff")
+    _keys: ClassVar[tuple[str, ...]] = ("target_message_id", "preserve_compaction_handoff", "last_user_only")
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,8 +396,10 @@ def _parse_transcript(operation: str, payload: dict[str, Any]) -> MutationComman
     if operation == "import" and set(payload) == {"sessions"} and isinstance(payload["sessions"], list):
         return Import(tuple(payload["sessions"]))
     target = payload.get("target_message_id")
-    if operation == "rewind" and "target_message_id" in payload and not set(payload) - {"target_message_id", "preserve_compaction_handoff"} and type(target) is int and target > 0 and type(payload.get("preserve_compaction_handoff", False)) is bool:
-        return Rewind(target, payload.get("preserve_compaction_handoff"))
+    if (operation == "rewind" and not set(payload) - set(Rewind._keys)
+            and type(target) is int and target > 0
+            and all(type(payload.get(key, False)) is bool for key in ("preserve_compaction_handoff", "last_user_only"))):
+        return Rewind(target, payload.get("preserve_compaction_handoff"), payload.get("last_user_only"))
     return None
 
 

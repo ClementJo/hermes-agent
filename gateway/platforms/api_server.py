@@ -145,7 +145,7 @@ def _session_row(session, entry=None) -> dict[str, Any]:
         "source", "user_id", "model", "title", "started_at", "ended_at", "end_reason", "message_count",
         "tool_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
         "reasoning_tokens", "estimated_cost_usd", "actual_cost_usd", "api_call_count", "parent_session_id", "pinned",
-        "archived", "hidden", "system_prompt")} | {"id": session.session_id, "model_config": dict(session.model_config)}
+        "archived", "hidden", "system_prompt", "runtime_revision", "runtime_generation")} | {"id": session.session_id, "model_config": dict(session.model_config)}
     if entry is not None:
         row.update(last_active=entry.last_active, preview=entry.preview)
         row.update({"_lineage_root_id": entry.lineage_root_id} if entry.lineage_root_id is not None else {})
@@ -1562,6 +1562,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("GET", "/api/sessions/{session_id}/messages", self._handle_session_messages),
             ("GET", "/api/sessions/{session_id}/messages/{message_id}", self._handle_session_message),
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
+            ("POST", "/api/sessions/{session_id}/rewind", self._handle_session_rewind),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
@@ -2440,7 +2441,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "message_count", "tool_call_count", "input_tokens", "output_tokens",
             "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd",
             "actual_cost_usd", "api_call_count", "parent_session_id", "last_active", "preview",
-            "_lineage_root_id", "pinned", "archived", "hidden")
+            "_lineage_root_id", "pinned", "archived", "hidden", "runtime_revision", "runtime_generation")
         payload = {key: session.get(key) for key in safe_keys if key in session}
         # SQLite stores the flags as 0/1.
         payload.update(
@@ -2618,6 +2619,54 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         except (TitleConflict, CanonicalTitleLocked) as exc:
             return _error_response(str(exc), 400, code="invalid_title")
         return web.json_response({"object": "hermes.session", "session": self._session_response(session)}, status=201)
+
+    @_require_auth
+    async def _handle_session_rewind(self, request: web.Request) -> web.Response:
+        """Take back the last user exchange of the authenticated API conversation."""
+        from gateway.platforms.api_server_authority_runs import store_error_response
+        from gateway.session_api import restore_api_session
+        from gateway.session_authorities import require_active_authority
+        from gateway.session_contract import SessionActor
+        from gateway.session_mutations import mutate_session
+        from persistence import STORE_FAILURES, AuthorityRefusal
+        from persistence.core.errors import MUTATION_GUARD_REFUSALS
+
+        if not self._expected_api_key():
+            return self._auth_failed_response()
+        body, error = await self._read_json_body(request)
+        if error is not None:
+            return error
+        if (set(body) != {'request_id', 'expected_revision', 'expected_generation', 'target_message_id'}
+                or not isinstance(body['request_id'], str) or not 1 <= len(body['request_id']) <= 1024
+                or any(type(body[key]) is not int or not 0 <= body[key] <= 2**63 - 1
+                       for key in ('expected_revision', 'expected_generation', 'target_message_id'))):
+            return _error_response("Incomplete rewind identity", 400, code="invalid_params")
+        session_id = request.match_info['session_id']
+        try:
+            authority = require_active_authority(self.gateway_runner, self._ensure_store)
+            binding = await asyncio.to_thread(authority.persistence.bindings.api_binding, session_id)
+            if binding is None or binding.storage_source != 'api_server' or binding.profile_id != authority.profile_id:
+                raise AuthorityRefusal('not_found')
+            key, error = self._parse_session_key_header(request)
+            if error is not None:
+                return error
+            if binding.declared_key is not None and key != binding.declared_key:
+                raise AuthorityRefusal('not_found')
+            ref = restore_api_session(authority, session_id)
+            actor = SessionActor('api', authority.profile_id, frozenset({'session:control'}), 'api-rewind')
+            target = body.pop('target_message_id')
+            result = await mutate_session(authority, actor, ref, dict(
+                **body, session_id=session_id, operation='rewind',
+                payload={'target_message_id': target, 'last_user_only': True}))
+        except MUTATION_GUARD_REFUSALS:
+            return _error_response("Session is busy", 409, code="session_busy")
+        except AuthorityRefusal as exc:
+            if exc.reason == 'not_found':
+                return _error_response("Session not found", 404, code="session_not_found")
+            return store_error_response(_openai_error, exc)
+        except STORE_FAILURES as exc:
+            return store_error_response(_openai_error, exc)
+        return web.json_response(result)
 
     @_require_auth
     async def _handle_get_session(self, request: web.Request) -> web.Response:

@@ -3381,6 +3381,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         with suppress(Exception):
             body = await request.json()
         if isinstance(body, dict):
+            if "retry_of" in body:
+                from cron.jobs import retry_unstarted_job
+                attempt = body["retry_of"]
+                if not isinstance(attempt, str) or not re.fullmatch(r"[a-f0-9]{32}", attempt) or len(body) != 1:
+                    return web.json_response({"error": "Invalid retry request"}, status=400)
+                return self._job_response(lambda jid: retry_unstarted_job(jid, attempt), job_id,
+                                          notify=False, invalid_input=(ValueError,))
             raw_prompt = body.get("prompt")
             if raw_prompt is not None:
                 extra_prompt = str(raw_prompt)

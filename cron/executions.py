@@ -36,11 +36,11 @@ HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
 # ``cancelled``: an operator stopped the run (``hermes cron cancel``, removing the job mid-run).
 # ``missed``: never started — one row books every occurrence the scheduler skipped past.
-_TERMINAL_STATES = ("completed", "failed", "unknown", "cancelled", "missed")
-_STATUS_CHECK = "('claimed','running','completed','failed','unknown','cancelled','missed')"
+_TERMINAL_STATES = ("completed", "failed", "unknown", "cancelled", "missed", "refused", "deferred")
+_STATUS_CHECK = "('claimed','running','completed','failed','unknown','cancelled','missed','refused','deferred')"
 # Outcomes the attempt's own firer booked: receipt recovery, the external-worker waiter and the
 # dead-owner sweep must treat these as final, never replay or re-book them.
-FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
+FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled", "refused", "deferred"})
 # Every write on this file waits out another writer this long before raising ``database is
 # locked``. The gateway and each restart-safe worker share the file, and a burst of synchronous
 # commits can hold the lock past ``open_db``'s 5 s default: the dispatch receipt then failed (the
@@ -121,16 +121,21 @@ def _widen_status_check(conn: sqlite3.Connection) -> None:
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='executions'").fetchone()
         return row[0] if row is not None else None
 
-    if "'missed'" in (current_sql() or "'missed'"):
+    if "'deferred'" in (current_sql() or "'deferred'"):
         return
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        old_sql = current_sql() or "'missed'"
-        if "'missed'" not in old_sql:
+        old_sql = current_sql() or "'deferred'"
+        if "'deferred'" not in old_sql:
             columns = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(executions)"))
             conn.execute("ALTER TABLE executions RENAME TO executions_pre_widen")
-            conn.execute(old_sql.replace("'unknown')", "'unknown','cancelled','missed')", 1))
+            import re
+            new_sql, count = re.subn(r"(?i)(CHECK\s*\(\s*status\s+IN\s*)\([^)]*\)",
+                                     lambda m: m[1] + _STATUS_CHECK, old_sql, count=1)
+            if count != 1:
+                raise RuntimeError("Unknown cron ledger status constraint")
+            conn.execute(new_sql)
             conn.execute(
                 f"INSERT INTO executions ({columns}) SELECT {columns} FROM executions_pre_widen")
             conn.execute("DROP TABLE executions_pre_widen")
@@ -354,7 +359,7 @@ def mark_execution_running(execution_id: str) -> Optional[dict[str, Any]]:
 
 def finish_execution(
     execution_id: str, *, success: bool, error: Optional[str] = None,
-    delivery_outcome: Optional[str] = None, cancelled: bool = False,
+    delivery_outcome: Optional[str] = None, cancelled: bool = False, admission_status: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Write a terminal result once; terminal attempts cannot be rewritten.
 
@@ -362,7 +367,9 @@ def finish_execution(
     settles through ``recover_receipted_execution``.
     """
     now = _hermes_now().isoformat()
-    status = "cancelled" if cancelled else ("completed" if success else "failed")
+    if admission_status is not None and (success or admission_status not in {"refused", "deferred"}):
+        raise ValueError("Invalid cron admission status")
+    status = admission_status or ("cancelled" if cancelled else ("completed" if success else "failed"))
     detail = None if success else (str(error) if error else "unknown failure")
     if detail is not None:
         # executions.db is durable like jobs.json: scrub raw error text before it lands on disk.
@@ -415,7 +422,7 @@ def record_missed_occurrences(
     return record
 
 
-def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None):
+def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None, admission_status=None):
     """Settle a verified canonical receipt after owner loss, including its unknown audit row.
 
     Terminal verdicts stay immutable. A live firer still owns its bookkeeping
@@ -424,6 +431,8 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
     from cron.jobs_error_text import sanitize_persisted_error
 
     now = _hermes_now().isoformat()
+    if admission_status is not None and (success or admission_status not in {'refused', 'deferred'}):
+        raise ValueError('Invalid cron admission status')
     detail = None if success else sanitize_persisted_error(str(error) if error else 'unknown failure')
     with _transaction() as conn:
         row = _recoverable_row(conn, execution_id, job_id)
@@ -432,7 +441,7 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
         conn.execute(
             """UPDATE executions SET status=?, finished_at=?, error=?, handoff_pending=0,
                handoff_started_at=NULL, delivery_outcome=? WHERE id=?""",
-            ('completed' if success else 'failed', now, detail, delivery_outcome, execution_id))
+            (admission_status or ('completed' if success else 'failed'), now, detail, delivery_outcome, execution_id))
         _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
     _emit_execution_state(record, delivery_outcome=delivery_outcome)

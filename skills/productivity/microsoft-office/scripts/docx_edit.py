@@ -3,7 +3,8 @@
 """Edit an existing .docx in place (or to a new file).
 
 Subcommands:
-  replace   find-and-replace text, preserving run formatting
+  replace   find-and-replace text, preserving run formatting (exit 1, nothing
+            written, when no text matches)
   set-cell  set the text of a table cell
   insert    insert a paragraph before a given body paragraph index
   delete    delete a body paragraph by index
@@ -239,6 +240,12 @@ def main() -> int:
     else:
         result = cmd_style(doc, args)
 
+    if args.cmd == "replace" and result["replacements"] == 0:
+        # Nothing matched: the document is unchanged, so this is not a success.
+        print(json.dumps({"ok": False, "replacements": 0,
+                          "error": f"no text matching {args.find!r}"},
+                         ensure_ascii=False))
+        return 1
     out = args.output or args.path
     doc.save(out)
     result.update({"ok": True, "output": out})

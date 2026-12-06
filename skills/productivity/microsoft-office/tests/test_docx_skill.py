@@ -178,6 +178,16 @@ class TestEdit:
         run_ = next(r for r in para.runs if "REPLACED" in r.text)
         assert run_.bold is True  # formatting survived
 
+    def test_replace_without_match_fails_and_writes_nothing(
+            self, created: Path, workdir: Path):
+        out = workdir / "no-match.docx"
+        proc = run_raw("docx_edit.py", "replace", created, "--find",
+                       "text-that-is-absent", "--replace", "X", "-o", out)
+        assert proc.returncode == 1
+        report = json.loads(proc.stdout.decode("utf-8"))
+        assert report["ok"] is False and report["replacements"] == 0
+        assert not out.exists()
+
     def test_set_cell(self, created: Path, workdir: Path):
         out = workdir / "cell.docx"
         run("docx_edit.py", "set-cell", created, "--table", "0", "--row",

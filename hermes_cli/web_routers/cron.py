@@ -383,7 +383,8 @@ def _execution_contains(
 # "missed ×3 (...)"), the row's whole point — show it like a failure's.
 _LABELS_WITH_REASON = frozenset({"FAILED", "CANCELLED", "MISSED"})
 # Terminal attempts that carry a real outcome (``unknown`` is an owner that vanished).
-_OUTCOME_STATES = ("completed", "failed", "cancelled", "missed")
+_ADMISSION_STATES = ("refused", "deferred")
+_OUTCOME_STATES = ("completed", "failed", "cancelled", "missed", *_ADMISSION_STATES)
 
 
 def _execution_status_title(status: str, error: str, fallback: str) -> str:
@@ -576,7 +577,17 @@ def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: 
 
         docs, attempts = _list_cron_output_runs(job, canonical, selected, limit_n)
 
-    return {"runs": _reconcile_cron_runs(session_runs, docs, attempts, canonical, limit_n), "limit": limit_n}
+    rows = _reconcile_cron_runs(session_runs, docs, attempts, canonical, limit_n)
+    retried = set((job or {}).get("admission_retries") or [])
+    for row in rows:
+        if row.get("execution_status") in _ADMISSION_STATES:
+            attempt_id = row["id"].rsplit(":", 1)[-1]
+            latest = bool(attempts and attempts[0]["id"] == attempt_id)
+            terminal = (job or {}).get("state") in {"completed", "error"}
+            row["retry_available"] = (attempt_id not in retried and
+                                      (not terminal or (latest and job["state"] == "completed"
+                                                        and job.get("last_status") in _ADMISSION_STATES)))
+    return {"runs": rows, "limit": limit_n}
 
 
 # A doc within this of a session's span can be that session's run's doc (see _doc_matches_session).
@@ -605,12 +616,23 @@ def _reconcile_cron_runs(
     def matches(doc_ts: float, sessions: list[dict[str, Any]]) -> bool:
         return any(_doc_matches_session(doc_ts, s, _SESSION_DOC_MATCH_SECONDS) for s in sessions)
 
+    # No output document can belong to a fire refused before dispatch. A canonical
+    # owner may already have reserved a session when its final check deferred the fire.
+    held = {a["id"]: a for a in attempts if a["status"] in _ADMISSION_STATES}
+    session_runs = [s for s in session_runs if s.get("cron_execution_id") not in held]
     by_execution = {s["cron_execution_id"]: s for s in session_runs if s.get("cron_execution_id")}
     legacy = [s for s in session_runs if not s.get("cron_execution_id")]
-    terminal = [(index, a) for index, a in enumerate(attempts) if a["status"] in _OUTCOME_STATES]
+    terminal = [(index, a) for index, a in enumerate(attempts)
+                if a["status"] in _OUTCOME_STATES and a["id"] not in held]
     represented = {index for index, a in terminal if a["id"] in by_execution}
     paired: set = set()
     merged = _with_cancel_reasons(session_runs, terminal)
+    for attempt in held.values():
+        merged.append({
+            **_cron_output_run_row(attempt["finished_at"] or attempt["claimed_at"], attempt["status"], None),
+            "id": f"cron_output:{canonical_job_id}:exec:{attempt['id']}",
+            "execution_status": attempt["status"], "admission_reason": attempt["error"],
+        })
 
     for doc in docs:
         doc_ts = float(doc.get("started_at") or 0)

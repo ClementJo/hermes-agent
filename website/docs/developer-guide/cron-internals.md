@@ -8,6 +8,18 @@ description: "How Hermes stores, schedules, edits, pauses, skill-loads, and deli
 
 The cron subsystem provides scheduled task execution — from simple one-shot delays to recurring cron-expression jobs with skill injection and cross-platform delivery.
 
+## Admission before execution
+
+A managed installation can set `cron.admission_plugin` to a plugin ID. That plugin
+calls `ctx.register_cron_admission(callback)` at discovery. The callback receives
+the bound `execution` identity and a copy of the `job`. It returns
+`{"decision": "allow"}`, or a decision of `refused` or `deferred` with a short
+machine-readable `reason`. A missing or unavailable required plugin refuses the
+attempt. Both scheduled and manually requested runs are checked before script or
+agent startup. An unstarted attempt has a ledger entry and produces no output.
+A client can retry an eligible attempt once through the run endpoint with its
+execution ID in `retry_of`.
+
 ## Key Files
 
 | File | Purpose |

@@ -2471,6 +2471,12 @@ def run_job(
     result, _worker_state = {}, {}  # result outlives the try: a turn failed after it returned keeps its usage
     scope = None
     try:
+        # The canonical owner may consume its queue after the firing process checked admission.
+        from cron.admission import decision
+        verdict = decision(job, execution_id)
+        if verdict:
+            job["_cron_admission"] = verdict
+            return False, "", "", verdict[1]
         early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
         if early is not None:
             return early
@@ -3151,6 +3157,7 @@ def _run_one_job_body(
         execution_id = create_execution(
             job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"))["id"]
     job = dict(job, execution_id=execution_id)
+    job.pop("_cron_admission", None)
     # The execution id is resolved BEFORE the fence so ``hermes cron cancel`` can join the same
     # cancel seam: the marker it writes is polled by whichever process owns this attempt.
     fence = _FireOwnership(job, claim_lost, transport_cancel, CancelRequest(execution_id))
@@ -3192,6 +3199,12 @@ def _run_one_job_body(
             logger.warning("Cron job %s lost execution ownership before start; skipping", job["id"])
             return True
 
+        from cron import admission
+        verdict = admission.decision(job, execution_id)
+        if verdict:
+            admission.settle(job, execution_id, verdict, fire_owner)
+            return True
+
         # Bind the firing profile's COMPLETE terminal policy for this fire — agent build, run, delivery
         # and bookkeeping (gateway/run.py _profile_runtime_scope does the same per turn) — else the
         # ticker reads process-global TERMINAL_* env another profile pinned (#68559, #98581). A
@@ -3225,6 +3238,9 @@ def _run_one_job_body(
         if outcome is None:  # an operator cancel stopped it and is already booked
             return True
         success, output, final_response, error = outcome
+        if verdict := job.pop("_cron_admission", None):
+            admission.settle(job, execution_id, verdict, fire_owner)
+            return True
 
         if _fire_claim_ownership_lost():
             _teardown_deferred()

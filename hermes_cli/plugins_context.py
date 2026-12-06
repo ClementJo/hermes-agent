@@ -805,6 +805,11 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
                 _facade().logger.warning("Plugin '%s' locale file %s skipped: %s", self.manifest.name, file, exc)
         return handles
 
+    def register_cron_admission(self, callback: Callable) -> PluginRegistration:
+        """Decide whether an owned cron attempt may start in this profile."""
+        return self._track_mapping_entry(
+            "cron_admission", self.plugin_id, self._manager._cron_admission_providers, callback)
+
     def register_hook(self, hook_name: str, callback: Callable, *, hold_stream: bool = False) -> PluginRegistration:
         """Register a lifecycle hook callback (``PluginDispatchMixin.track_hook``)."""
         return self._manager.track_hook(self, hook_name, callback, hold_stream=hold_stream)

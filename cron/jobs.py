@@ -426,7 +426,7 @@ def fire_claim_fence(job_id: str, *, expected_owner: str):
 
 # Fields that must never change after creation: ``id`` is a path component under OUTPUT_DIR, so an
 # update could leak ``../escape``/absolute/nested values into output writes/deletes.
-_IMMUTABLE_JOB_FIELDS = frozenset({"id"})
+_IMMUTABLE_JOB_FIELDS = frozenset({"id", "admission_retries"})
 
 
 def _job_output_dir(job_id: str) -> Path:
@@ -2088,7 +2088,7 @@ def _fill_missing_next_run(updated: dict[str, Any]) -> None:
     updated["next_run_at"] = next_run
 
 
-def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]:
+def update_job(job_id: str, updates: dict[str, Any], *, require_runnable: bool = False) -> Optional[dict[str, Any]]:
     """Update a job by ID, refreshing derived schedule fields when needed."""
     # ``id`` is a path component under OUTPUT_DIR — changing it would leak path-escape values.
     bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
@@ -2096,6 +2096,8 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
 
     def apply(jobs, i, job):
+        if require_runnable and not is_job_runnable(job):
+            raise ValueError("Resume the paused job before requesting a run")
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
         _apply_pin_update(job, updates)
@@ -2228,8 +2230,16 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
             f"Cannot run: job '{name}' is {job.get('state')} (terminal). "
             f"Create a new occurrence with 'hermes cron resume {name} "
             "--run-now' or '--at <ISO-8601>'.")
+    from cron.admission import configured_provider
+    fields = _manual_fire_fields(job, extra_prompt)
+    if configured_provider() is not None:
+        return update_job(job["id"], fields, require_runnable=True)
+    return update_job(job["id"], fields)
+
+
+def _manual_fire_fields(job, extra_prompt=None):
     manual_run_at = _hermes_now().isoformat()
-    return update_job(job["id"], {
+    return {
         "enabled": True,
         "state": "scheduled",
         "paused_at": None,
@@ -2240,7 +2250,47 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
         "manual_run_at": manual_run_at, extra_fire.RESTORE_KEY: extra_fire.restore_target(job),
         "manual_run_prompt": (extra_prompt or None),
         **({SKIP_MISSED_ON_RESUME: None} if job.get(SKIP_MISSED_ON_RESUME) else {}),
-    })
+    }
+
+
+def retry_unstarted_job(job_id, execution_id):
+    """Queue one explicit retry of a refused/deferred attempt. Receipt and intent share one write."""
+    from cron.executions import list_executions
+
+    def apply(jobs, index, job):
+        attempts = list_executions(job_id=job_id, limit=100)
+        held = {a["id"] for a in attempts if a["status"] in {"refused", "deferred"}}
+        if execution_id not in held:
+            raise ValueError("No such unstarted attempt")
+        receipts = set(job.get("admission_retries") or []) & held
+        if execution_id in receipts:
+            return _normalize_job_record(job)
+        if job.get("manual_run_at") or any(a["status"] in {"claimed", "running"} for a in attempts):
+            raise ValueError("A run is already pending")
+        if is_terminal_job(job):
+            if (job.get("state") != "completed" or attempts[0]["id"] != execution_id
+                    or job.get("last_status") not in {"refused", "deferred"} or job.get("paused_at")):
+                raise ValueError("This occurrence cannot be retried")
+            # Replace just the unstarted final occurrence in the existing finite budget.
+            now = _hermes_now().isoformat()
+            repeat = job.get("repeat") or {}
+            if repeat.get("completed"):
+                repeat["completed"] -= 1
+            _activate_job_record(job)
+            if job["schedule"].get("kind") == "once":
+                job["schedule"] = parse_schedule(now)
+                job["schedule_display"] = job["schedule"].get("display", now)
+            job["next_run_at"] = now
+        else:
+            if not is_job_runnable(job):
+                raise ValueError("Resume the paused job before requesting a run")
+            job.update(_manual_fire_fields(job))
+        job["admission_retries"] = sorted(receipts | {execution_id})
+        jobs[index] = job
+        save_jobs(jobs)
+        return _normalize_job_record(job)
+
+    return _with_job(job_id, apply)
 
 
 def _claim_is_live(claim: Any, now: datetime, ttl_seconds: float) -> bool:
@@ -2402,7 +2452,7 @@ def _record_run_outcome(
     delivery_failed = isinstance(delivery_error, str) and bool(delivery_error.strip())
     job["last_status"] = status or (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
-    cancelled = status == "cancelled"  # an operator stop is not a failure
+    cancelled = status in {"cancelled", "refused", "deferred"}  # no execution failure
     job["last_error"] = None if success or cancelled else jobs_error_text.sanitize_persisted_error(error)
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
@@ -2742,7 +2792,8 @@ def claim_job_for_fire(
             return False
         # Both enabled and pause markers must clear — a half-paused record must not claim. ``force``
         # (Trigger-now on a paused job) bypasses the gate and atomically resumes the job below.
-        if not force and not is_job_runnable(job):
+        from cron.admission import configured_provider
+        if not is_job_runnable(job) and (not force or configured_provider() is not None):
             return False
         now = _hermes_now()
         if _claim_is_live(job.get("fire_claim"), now, claim_ttl_seconds):
